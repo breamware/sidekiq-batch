@@ -156,56 +156,149 @@ describe Sidekiq::Batch do
     let(:batch) { Sidekiq::Batch.new }
     let(:bid) { batch.bid }
     let(:jid) { 'ABCD' }
-    before { Sidekiq.redis { |r| r.hset("BID-#{bid}", 'pending', 1) } }
 
-    context 'complete' do
-      let(:failed_jid) { 'xxx' }
-
-      it 'tries to call complete callback' do
-        expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid)
-        Sidekiq::Batch.process_failed_job(bid, failed_jid)
+    context '#jobs was executed with a pending job' do
+      before do
+        Sidekiq.redis do |r|
+          r.multi do |pipeline|
+            pipeline.hset("BID-#{bid}", 'pending', 1)
+            pipeline.hset("BID-#{bid}", 'block_executed', 'true')
+          end
+        end
       end
 
-      it 'add job to failed list' do
-        Sidekiq::Batch.process_failed_job(bid, 'failed-job-id')
-        Sidekiq::Batch.process_failed_job(bid, failed_jid)
-        failed = Sidekiq.redis { |r| r.smembers("BID-#{bid}-failed") }
-        expect(failed).to eq(['failed-job-id', 'xxx'])
+      context 'complete' do
+        let(:failed_jid) { 'xxx' }
+
+        it 'tries to call complete callback' do
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid)
+          Sidekiq::Batch.process_failed_job(bid, failed_jid)
+        end
+
+        it 'add job to failed list' do
+          Sidekiq::Batch.process_failed_job(bid, 'failed-job-id')
+          Sidekiq::Batch.process_failed_job(bid, failed_jid)
+          failed = Sidekiq.redis { |r| r.smembers("BID-#{bid}-failed") }
+          expect(failed).to eq(['failed-job-id', 'xxx'])
+        end
       end
+
     end
+
+    context '#jobs was not executed' do
+
+      it 'batch should not complete before #jobs has finished being executed' do
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:complete, bid)
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:success, bid)
+
+        jid1 = nil
+        jid2 = nil
+        batch.jobs do
+          jid1 = TestWorker.perform_async
+          Sidekiq::Batch.process_failed_job(bid, jid1) # <- job complete but batch should not complete
+          jid2 = TestWorker.perform_async
+        end # <- jobs executed and a pending job then batch should not complete
+        RSpec::Mocks.space.proxy_for(Sidekiq::Batch).reset
+        expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid).ordered
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:success, bid)
+        Sidekiq::Batch.process_failed_job(bid, jid2) # <- all jobs completed then batch should complete
+      end
+
+      it 'batch should complete after #jobs has finished being executed and there is no pending jobs' do
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:complete, bid)
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:success, bid)
+
+        batch.jobs do
+          TestWorker.perform_async
+          Sidekiq::Batch.process_failed_job(bid, jid) # <- job complete but batch should not complete
+          RSpec::Mocks.space.proxy_for(Sidekiq::Batch).reset
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid).ordered
+          expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:success, bid)
+        end # <- jobs executed and no pending jobs then batch should complete
+      end
+
+    end
+
   end
 
   describe '#process_successful_job' do
     let(:batch) { Sidekiq::Batch.new }
     let(:bid) { batch.bid }
     let(:jid) { 'ABCD' }
-    before { Sidekiq.redis { |r| r.hset("BID-#{bid}", 'pending', 1) } }
 
-    context 'complete' do
-      before { batch.on(:complete, Object) }
-      # before { batch.increment_job_queue(bid) }
-      before { batch.jobs do TestWorker.perform_async end }
-      before { Sidekiq::Batch.process_failed_job(bid, 'failed-job-id') }
-
-      it 'tries to call complete callback' do
-        expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid)
-        Sidekiq::Batch.process_successful_job(bid, 'failed-job-id')
+    context '#jobs was executed with a pending job' do
+      before do
+        Sidekiq.redis do |r|
+          r.multi do |pipeline|
+            pipeline.hset("BID-#{bid}", 'pending', 1)
+            pipeline.hset("BID-#{bid}", 'block_executed', 'true')
+          end
+        end
       end
+
+      context 'complete' do
+        before { batch.on(:complete, Object) }
+        # before { batch.increment_job_queue(bid) }
+        before { batch.jobs do TestWorker.perform_async end }
+        before { Sidekiq::Batch.process_failed_job(bid, 'failed-job-id') }
+
+        it 'tries to call complete callback' do
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid)
+          Sidekiq::Batch.process_successful_job(bid, 'failed-job-id')
+        end
+      end
+
+      context 'success' do
+        before { batch.on(:complete, Object) }
+
+        it 'tries to call complete callback' do
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid).ordered
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:success, bid).ordered
+          Sidekiq::Batch.process_successful_job(bid, jid)
+        end
+
+        it 'cleanups redis key' do
+          Sidekiq::Batch.process_successful_job(bid, jid)
+          expect(Sidekiq.redis { |r| r.get("BID-#{bid}-pending") }.to_i).to eq(0)
+        end
+      end
+
     end
 
-    context 'success' do
-      before { batch.on(:complete, Object) }
-      it 'tries to call complete callback' do
+    context '#jobs was not executed' do
+
+      it 'batch should not complete before #jobs has finished being executed' do
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:complete, bid)
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:success, bid)
+
+        jid1 = nil
+        jid2 = nil
+        batch.jobs do
+          jid1 = TestWorker.perform_async
+          Sidekiq::Batch.process_successful_job(bid, jid1) # <- job complete but batch should not complete
+          jid2 = TestWorker.perform_async
+        end # <- jobs executed and a pending job then batch should not complete
+        RSpec::Mocks.space.proxy_for(Sidekiq::Batch).reset
         expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid).ordered
         expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:success, bid).ordered
-        Sidekiq::Batch.process_successful_job(bid, jid)
+        Sidekiq::Batch.process_successful_job(bid, jid2) # <- all jobs completed then batch should complete
       end
 
-      it 'cleanups redis key' do
-        Sidekiq::Batch.process_successful_job(bid, jid)
-        expect(Sidekiq.redis { |r| r.get("BID-#{bid}-pending") }.to_i).to eq(0)
+      it 'batch should complete after #jobs has finished being executed and there is no pending jobs' do
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:complete, bid)
+        expect(Sidekiq::Batch).to_not receive(:enqueue_callbacks).with(:success, bid)
+
+        batch.jobs do
+          TestWorker.perform_async
+          Sidekiq::Batch.process_successful_job(bid, jid) # <- job complete but batch should not complete
+          RSpec::Mocks.space.proxy_for(Sidekiq::Batch).reset
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:complete, bid).ordered
+          expect(Sidekiq::Batch).to receive(:enqueue_callbacks).with(:success, bid).ordered
+        end # <- jobs executed and no pending jobs then batch should complete
       end
+
     end
+
   end
 
   describe '#increment_job_queue' do
@@ -301,4 +394,5 @@ describe Sidekiq::Batch do
       end
     end
   end
+
 end

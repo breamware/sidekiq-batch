@@ -93,6 +93,7 @@ module Sidekiq
         end
 
         return [] if @queued_jids.size == 0
+
         conditional_redis_increment!(true)
 
         Sidekiq.redis do |r|
@@ -107,6 +108,8 @@ module Sidekiq
             pipeline.expire(@bidkey + "-jids", BID_EXPIRE_TTL)
           end
         end
+
+        block_executed!
 
         @queued_jids
       ensure
@@ -187,15 +190,32 @@ module Sidekiq
       end
     end
 
+    def block_executed!
+      _, pending, failed, children, complete, success = Sidekiq.redis do |r|
+        r.multi do |pipeline|
+          pipeline.hset(@bidkey, "block_executed", 'true')
+          pipeline.hget(@bidkey, "pending")
+          pipeline.scard("#{@bidkey}-failed")
+          pipeline.hincrby(@bidkey, "children", 0)
+          pipeline.scard("#{@bidkey}-complete")
+          pipeline.scard("#{@bidkey}-success")
+        end
+      end
+
+      self.class.send(:process_callbacks, @bid, pending, children, success, failed, complete)
+    end
+
     class << self
+
       def process_failed_job(bid, jid)
-        _, pending, failed, children, complete, parent_bid = Sidekiq.redis do |r|
+        _, pending, failed, children, block_executed, complete, parent_bid = Sidekiq.redis do |r|
           r.multi do |pipeline|
             pipeline.sadd("BID-#{bid}-failed", [jid])
 
             pipeline.hincrby("BID-#{bid}", "pending", 0)
             pipeline.scard("BID-#{bid}-failed")
             pipeline.hincrby("BID-#{bid}", "children", 0)
+            pipeline.hget("BID-#{bid}", "block_executed")
             pipeline.scard("BID-#{bid}-complete")
             pipeline.hget("BID-#{bid}", "parent_bid")
 
@@ -214,17 +234,18 @@ module Sidekiq
           end
         end
 
-        if pending.to_i == failed.to_i && children == complete
+        if block_executed == 'true' && pending.to_i == failed.to_i && children == complete
           enqueue_callbacks(:complete, bid)
         end
       end
 
       def process_successful_job(bid, jid)
-        failed, pending, children, complete, success, total, parent_bid = Sidekiq.redis do |r|
+        failed, pending, children, block_executed, complete, success, total, parent_bid = Sidekiq.redis do |r|
           r.multi do |pipeline|
             pipeline.scard("BID-#{bid}-failed")
             pipeline.hincrby("BID-#{bid}", "pending", -1)
             pipeline.hincrby("BID-#{bid}", "children", 0)
+            pipeline.hget("BID-#{bid}", "block_executed")
             pipeline.scard("BID-#{bid}-complete")
             pipeline.scard("BID-#{bid}-success")
             pipeline.hget("BID-#{bid}", "total")
@@ -236,11 +257,8 @@ module Sidekiq
           end
         end
 
-        all_success = pending.to_i.zero? && children == success
-        # if complete or successfull call complete callback (the complete callback may then call successful)
-        if (pending.to_i == failed.to_i && children == complete) || all_success
-          enqueue_callbacks(:complete, bid)
-          enqueue_callbacks(:success, bid) if all_success
+        if block_executed == 'true'
+          process_callbacks(bid, pending, children, success, failed, complete)
         end
       end
 
@@ -321,6 +339,16 @@ module Sidekiq
       end
 
     private
+
+      def process_callbacks(bid, pending, children, success, failed, complete)
+        all_success = pending.to_i.zero? && children == success
+        # if complete or successfull call complete callback (the complete callback may then call successful)
+
+        if (pending.to_i == failed.to_i && children == complete) || all_success
+          enqueue_callbacks(:complete, bid)
+          enqueue_callbacks(:success, bid) if all_success
+        end
+      end
 
       def push_callbacks args, queue
         Sidekiq::Client.push_bulk(

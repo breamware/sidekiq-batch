@@ -43,7 +43,7 @@ module Sidekiq
     end
 
     def on(event, callback, options = {})
-      return unless %w(success complete).include?(event.to_s)
+      return unless %w(success complete death).include?(event.to_s)
       callback_key = "#{@bidkey}-callbacks-#{event}"
       Sidekiq.redis do |r|
         r.multi do |pipeline|
@@ -244,6 +244,10 @@ module Sidekiq
         end
       end
 
+      def process_dead_job(bid, jid)
+        enqueue_callbacks(:death, bid)
+      end
+
       def enqueue_callbacks(event, bid)
         event_name = event.to_s
         batch_key = "BID-#{bid}"
@@ -311,6 +315,7 @@ module Sidekiq
             "BID-#{bid}",
             "BID-#{bid}-callbacks-complete",
             "BID-#{bid}-callbacks-success",
+            "BID-#{bid}-callbacks-death",
             "BID-#{bid}-failed",
 
             "BID-#{bid}-success",

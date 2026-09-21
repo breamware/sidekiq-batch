@@ -5,7 +5,7 @@ module Sidekiq
         include Sidekiq::Worker
 
         def perform(clazz, event, opts, bid, parent_bid)
-          return unless %w(success complete).include?(event)
+          return unless %w(success complete death).include?(event)
           clazz, method = clazz.split("#") if (clazz && clazz.class == String && clazz.include?("#"))
           method = "on_#{event}" if method.nil?
           status = Sidekiq::Batch::Status.new(bid)
@@ -92,6 +92,16 @@ module Sidekiq
               Batch.enqueue_callbacks(:complete, parent_bid)
             end
           end
+        end
+
+        def death(bid, status, parent_bid)
+          return unless parent_bid
+
+          # Death propagates up the batch tree so every ancestor's on_death callback
+          # runs once for the first job that dies anywhere beneath it. enqueue_callbacks
+          # guards against running a batch's death callbacks more than once.
+          Sidekiq.logger.debug {"Finalize parent death bid: #{parent_bid}"}
+          Batch.enqueue_callbacks(:death, parent_bid)
         end
 
         def cleanup_redis bid, callback_bid=nil

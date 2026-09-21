@@ -1,4 +1,5 @@
 require 'spec_helper'
+require 'sidekiq/api'
 
 class WorkerA
   include Sidekiq::Worker
@@ -25,7 +26,6 @@ describe 'Batch flow' do
     before { batch.description = 'describing the batch' }
     let(:status) { Sidekiq::Batch::Status.new(batch.bid) }
     let(:jids) { batch.jobs do 3.times do TestWorker.perform_async end end }
-    let(:queue) { Sidekiq::Queue.new }
 
     it 'correctly initializes' do
       expect(jids.size).to eq(3)
@@ -85,5 +85,33 @@ describe 'Batch flow' do
 
     end
 
+  end
+
+  context 'when a job in a nested batch dies' do
+    let(:parent) { Sidekiq::Batch.new }
+    let(:child) { Sidekiq::Batch.new }
+
+    def parent_death_callbacks
+      Sidekiq::Queue.new('default').select do |job|
+        job.klass == 'Sidekiq::Batch::Callback::Worker' &&
+          job.args[1] == 'death' &&
+          job.args[3] == parent.bid
+      end
+    end
+
+    it "runs the parent's death callback once for the first dead job" do
+      parent_jid = child_jid = nil
+      parent.on(:death, SampleCallback)
+      parent.jobs do
+        parent_jid = WorkerA.perform_async
+        child.jobs { child_jid = WorkerB.perform_async }
+      end
+
+      Sidekiq::Batch.process_dead_job(child.bid, child_jid)
+      expect(parent_death_callbacks.size).to eq(1)
+
+      Sidekiq::Batch.process_dead_job(parent.bid, parent_jid)
+      expect(parent_death_callbacks.size).to eq(1)
+    end
   end
 end

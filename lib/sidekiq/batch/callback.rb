@@ -95,9 +95,13 @@ module Sidekiq
         end
 
         def death(bid, status, parent_bid)
-          # Death callback is triggered when a job permanently fails after all retries
-          # Unlike success/complete, we don't need to trigger parent callbacks
-          # or update completion counters since the job has already been marked as failed
+          return unless parent_bid
+
+          # Death propagates up the batch tree so every ancestor's on_death callback
+          # runs once for the first job that dies anywhere beneath it. enqueue_callbacks
+          # guards against running a batch's death callbacks more than once.
+          Sidekiq.logger.debug {"Finalize parent death bid: #{parent_bid}"}
+          Batch.enqueue_callbacks(:death, parent_bid)
         end
 
         def cleanup_redis bid, callback_bid=nil
